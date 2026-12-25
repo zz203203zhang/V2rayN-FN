@@ -249,26 +249,48 @@ jobs:
           } > release_body.md
           cat release_body.md
 
-      - name: Create or update GitHub Release
+      - name: Remove stale release for tag if present
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release edit "${TAG}" \
-              --title "v2rayN-FN ${TAG}" \
-              --notes-file release_body.md \
-              --latest
-            gh release upload "${TAG}" \
-              fpk-assets/v2rayn-fn-*.fpk \
-              fpk-assets/SHA256SUMS.txt \
-              --clobber
-          else
-            gh release create "${TAG}" \
-              fpk-assets/v2rayn-fn-*.fpk \
-              fpk-assets/SHA256SUMS.txt \
-              --title "v2rayN-FN ${TAG}" \
-              --notes-file release_body.md \
-              --latest
-          fi
+          python3 - <<'PY' || true
+          import json, os, urllib.request
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          token = os.environ["GITHUB_TOKEN"]
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "v2rayn-fn-ci",
+          }
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/releases?per_page=30",
+              headers=headers,
+          )
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              releases = json.loads(resp.read().decode("utf-8"))
+          for rel in releases:
+              if rel.get("tag_name") == tag or (rel.get("draft") and rel.get("name") == f"v2rayN-FN {tag}"):
+                  rid = rel["id"]
+                  print(f"Deleting stale release id={rid} tag={rel.get('tag_name')} draft={rel.get('draft')}")
+                  del_req = urllib.request.Request(
+                      f"https://api.github.com/repos/{repo}/releases/{rid}",
+                      headers=headers,
+                      method="DELETE",
+                  )
+                  with urllib.request.urlopen(del_req, timeout=20):
+                      pass
+          PY
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "v2rayN-FN ${{ github.ref_name }}"
+          body_path: release_body.md
+          make_latest: true
+          files: |
+            fpk-assets/v2rayn-fn-*.fpk
+            fpk-assets/SHA256SUMS.txt
+          fail_on_unmatched_files: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

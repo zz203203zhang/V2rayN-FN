@@ -189,7 +189,7 @@ jobs:
           retention-days: 14
 
   release:
-    needs: build-fpk
+    needs: [version, build-fpk]
     runs-on: ubuntu-24.04
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
@@ -209,15 +209,21 @@ jobs:
           VER: ${{ needs.version.outputs.version }}
         run: |
           set -euo pipefail
+          VER="${VER:-${GITHUB_REF_NAME#v}}"
           (cd fpk-assets && sha256sum v2rayn-fn-*.fpk > SHA256SUMS.txt)
 
           {
-            if [ "$(git cat-file -t "refs/tags/${GITHUB_REF_NAME}" 2>/dev/null || true)" = "tag" ]; then
-              git for-each-ref --format='%(contents)' "refs/tags/${GITHUB_REF_NAME}"
+            if [ -f "docs/releases/${GITHUB_REF_NAME}.md" ]; then
+              cat "docs/releases/${GITHUB_REF_NAME}.md"
             else
-              echo "## v2rayN-FN ${GITHUB_REF_NAME}"
-              echo ""
-              echo "飞牛私有云（fnOS, x86_64）原生 \`.fpk\` 自动构建版本。"
+              git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}" 2>/dev/null || true
+              if [ "$(git cat-file -t "refs/tags/${GITHUB_REF_NAME}" 2>/dev/null || true)" = "tag" ]; then
+                git for-each-ref --format='%(contents)' "refs/tags/${GITHUB_REF_NAME}"
+              else
+                echo "## v2rayN-FN ${GITHUB_REF_NAME}"
+                echo ""
+                echo "飞牛私有云（fnOS, x86_64）原生 \`.fpk\` 自动构建版本。"
+              fi
             fi
             echo ""
             echo "## 安装包说明"

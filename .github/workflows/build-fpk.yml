@@ -63,6 +63,10 @@ jobs:
           git clone --depth 1 --branch "${V2RAYN_REF}" https://github.com/2dust/v2rayN.git /tmp/v2rayN
           mkdir -p app/server
           docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e DOTNET_CLI_HOME=/tmp \
+            -e NUGET_PACKAGES=/tmp/.nuget \
             -v /tmp/v2rayN:/src \
             -v "${PWD}/app/server:/out" \
             mcr.microsoft.com/dotnet/sdk:10.0 \
@@ -115,6 +119,11 @@ jobs:
           find app/server/bin -type f -exec chmod +x {} + 2>/dev/null || true
           ls -lh app/server/bin/
 
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
       - name: Build 2dust/v2rayN-WebUI
         run: |
           set -euo pipefail
@@ -135,9 +144,9 @@ jobs:
           FNPACK_SHA256: "72d2a4095da676b64510b023731a227b369d80f8079bc45ff8a2f802ec0480c1"
         run: |
           set -euo pipefail
-          curl -fsSL -o /usr/local/bin/fnpack "https://static2.fnnas.com/fnpack/fnpack-${FNPACK_VERSION}-linux-amd64"
-          echo "${FNPACK_SHA256}  /usr/local/bin/fnpack" | sha256sum -c -
-          chmod +x /usr/local/bin/fnpack
+          curl -fsSL -o /tmp/fnpack "https://static2.fnnas.com/fnpack/fnpack-${FNPACK_VERSION}-linux-amd64"
+          echo "${FNPACK_SHA256}  /tmp/fnpack" | sha256sum -c -
+          sudo install -m 0755 /tmp/fnpack /usr/local/bin/fnpack
           fnpack --help | head -3 || true
 
       - name: Prepare manifest, permissions, and verify package
@@ -184,6 +193,10 @@ jobs:
     runs-on: ubuntu-24.04
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Download fpk artifacts
         uses: actions/download-artifact@v4
         with:
@@ -191,10 +204,54 @@ jobs:
           pattern: v2rayn-fn-fpk-x86_64-*
           merge-multiple: true
 
+      - name: Prepare release notes and checksums
+        env:
+          VER: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          (cd fpk-assets && sha256sum v2rayn-fn-*.fpk > SHA256SUMS.txt)
+
+          {
+            if [ "$(git cat-file -t "refs/tags/${GITHUB_REF_NAME}" 2>/dev/null || true)" = "tag" ]; then
+              git for-each-ref --format='%(contents)' "refs/tags/${GITHUB_REF_NAME}"
+            else
+              echo "## v2rayN-FN ${GITHUB_REF_NAME}"
+              echo ""
+              echo "飞牛私有云（fnOS, x86_64）原生 \`.fpk\` 自动构建版本。"
+            fi
+            echo ""
+            echo "## 安装包说明"
+            echo ""
+            echo "| 文件名 | 打开方式 | 推荐度 |"
+            echo "| --- | --- | --- |"
+            echo "| \`v2rayn-fn-${VER}-x86_64.fpk\` | 点击桌面图标在浏览器新标签页打开 | 推荐 |"
+            echo "| \`v2rayn-fn-${VER}-iframe-x86_64.fpk\` | 在飞牛桌面内嵌窗口打开 | 可选 |"
+            echo ""
+            echo "### 安装方式"
+            echo ""
+            echo "- 飞牛桌面：**应用中心** -> 右上角 **手动安装** -> 上传 \`.fpk\` 文件；"
+            echo "- 或通过 SSH 执行："
+            echo "  \`\`\`bash"
+            echo "  sudo appcenter-cli install-fpk \"./v2rayn-fn-${VER}-x86_64.fpk\""
+            echo "  \`\`\`"
+            echo ""
+            echo "### SHA256 校验值"
+            echo ""
+            echo "\`\`\`text"
+            cat fpk-assets/SHA256SUMS.txt
+            echo "\`\`\`"
+          } > release_body.md
+          cat release_body.md
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: fpk-assets/v2rayn-fn-*.fpk
+          name: "v2rayN-FN ${{ github.ref_name }}"
+          body_path: release_body.md
+          make_latest: true
+          files: |
+            fpk-assets/v2rayn-fn-*.fpk
+            fpk-assets/SHA256SUMS.txt
           fail_on_unmatched_files: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

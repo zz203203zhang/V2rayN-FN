@@ -1,0 +1,13 @@
+appname               = v2rayn-fn
+version               = 0.2.11
+display_name          = v2rayN-FN
+desc                  = 基于 v2rayN (WebAPI + WebUI) 的飞牛 OS 原生代理管理应用，支持 Xray / sing-box 内核、浏览器管理页面、显式代理与 TUN 模式
+arch                  = x86_64
+platform              = x86
+source                = thirdparty
+maintainer            = v2rayn-fn
+desktop_uidir         = ui
+desktop_applaunchname = v2rayn-fn.Application
+service_port          = 15080
+ctl_stop              = true
+checkport             = true

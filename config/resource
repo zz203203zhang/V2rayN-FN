@@ -1,0 +1,12 @@
+{
+  "data-share": {
+    "shares": [
+      {
+        "name": "v2rayn-fn",
+        "permission": {
+          "rw": ["v2rayn-fn"]
+        }
+      }
+    ]
+  }
+}

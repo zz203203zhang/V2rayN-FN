@@ -1,0 +1,337 @@
+#!/bin/bash
+set -u
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+APP_BASE="$(cd "$HERE/.." && pwd)"
+
+resolve_real_dir() {
+    local d="$1"
+    if command -v readlink >/dev/null 2>&1; then
+        readlink -f "$d" 2>/dev/null || echo "$d"
+    elif [ -d "$d" ]; then
+        (cd "$d" 2>/dev/null && pwd -P) || echo "$d"
+    else
+        echo "$d"
+    fi
+}
+
+if [ -n "${TRIM_APPDEST:-}" ]; then
+    APPDEST="$TRIM_APPDEST"
+elif [ -d "$APP_BASE/target" ]; then
+    APPDEST="$APP_BASE/target"
+else
+    APPDEST="$APP_BASE"
+fi
+PKGETC="${TRIM_PKGETC:-$APP_BASE/etc}"
+PKGVAR="${TRIM_PKGVAR:-$APP_BASE/var}"
+
+APPDEST="$(resolve_real_dir "$APPDEST")"
+PKGETC="$(resolve_real_dir "$PKGETC")"
+PKGVAR="$(resolve_real_dir "$PKGVAR")"
+DATA_DIR="$PKGVAR/data"
+
+ENV_FILE="$PKGETC/v2rayn-fn.env"
+SERVER_DIR="$APPDEST/server"
+SERVER_BIN="$SERVER_DIR/v2rayN.WebAPI"
+SERVER_ENV="$SERVER_DIR/.env"
+PROXY_SCRIPT="$APPDEST/web_proxy.py"
+TUN_SCRIPT="$APPDEST/tun_manager.py"
+WEBUI_DIR="$APPDEST/webui"
+
+WEBAPI_PID_FILE="$PKGVAR/webapi.pid"
+WEBPROXY_PID_FILE="$PKGVAR/webproxy.pid"
+WEBAPI_LOG="$PKGVAR/webapi.log"
+WEBPROXY_LOG="$PKGVAR/webproxy.log"
+
+log_msg() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "$WEBAPI_LOG" 2>/dev/null || true
+}
+
+fail() {
+    log_msg "ERROR: $1"
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        echo "$1" > "$TRIM_TEMP_LOGFILE"
+    else
+        echo "ERROR: $1" >&2
+    fi
+    exit 1
+}
+
+pid_of() {
+    [ -f "$1" ] || return 1
+    local p
+    p="$(tr -dc '0-9' < "$1" 2>/dev/null)"
+    [ -n "$p" ] || return 1
+    printf '%s' "$p"
+}
+
+is_pid_running() {
+    local p
+    p="$(pid_of "$1")" || return 1
+    kill -0 "$p" 2>/dev/null
+}
+
+generate_key() {
+    if command -v openssl >/dev/null 2>&1; then
+        openssl rand -hex 16
+    else
+        od -An -tx1 -N16 /dev/urandom | tr -d ' \n'
+    fi
+}
+
+ensure_env() {
+    mkdir -p "$PKGETC" "$PKGVAR" "$DATA_DIR"
+
+    V2RAYN_WEB_API_KEY=""
+    V2RAYN_WEB_PORT="15080"
+    V2RAYN_API_PORT="5080"
+
+    if [ -f "$ENV_FILE" ]; then
+        set -a
+        # shellcheck disable=SC1090
+        . "$ENV_FILE"
+        set +a
+    fi
+
+    V2RAYN_WEB_PORT="${V2RAYN_WEB_PORT:-15080}"
+    V2RAYN_API_PORT="${V2RAYN_API_PORT:-5080}"
+
+    if [ -z "${V2RAYN_WEB_API_KEY:-}" ]; then
+        V2RAYN_WEB_API_KEY="$(generate_key)"
+        umask 077
+        cat > "$ENV_FILE" <<EOF
+V2RAYN_WEB_API_KEY=${V2RAYN_WEB_API_KEY}
+V2RAYN_WEB_PORT=${V2RAYN_WEB_PORT}
+V2RAYN_API_PORT=${V2RAYN_API_PORT}
+EOF
+        chmod 600 "$ENV_FILE"
+    fi
+
+    if [ -d "$SERVER_DIR" ]; then
+        umask 077
+        cat > "$SERVER_ENV" <<EOF
+V2RAYN_WEB_API_KEY=${V2RAYN_WEB_API_KEY}
+ASPNETCORE_URLS=http://127.0.0.1:${V2RAYN_API_PORT}
+V2RAYN_DATA_HOME=${DATA_DIR}
+EOF
+        chmod 600 "$SERVER_ENV"
+    fi
+}
+
+stop_pid_file() {
+    local pid_file="$1"
+    local p
+    p="$(pid_of "$pid_file")" || {
+        rm -f "$pid_file"
+        return 0
+    }
+    if kill -0 "$p" 2>/dev/null; then
+        kill -TERM "$p" 2>/dev/null || true
+        local i=0
+        while [ "$i" -lt 8 ]; do
+            if ! kill -0 "$p" 2>/dev/null; then
+                break
+            fi
+            sleep 1
+            i=$((i + 1))
+        done
+        if kill -0 "$p" 2>/dev/null; then
+            kill -KILL "$p" 2>/dev/null || true
+        fi
+    fi
+    rm -f "$pid_file"
+}
+
+resolve_bypass_gid() {
+    if ! command -v setpriv >/dev/null 2>&1; then
+        return 0
+    fi
+    local gid=""
+    if command -v getent >/dev/null 2>&1; then
+        gid="$(getent group v2rayn-fn 2>/dev/null | cut -d: -f3 | tr -dc '0-9')"
+    fi
+    if [ -z "$gid" ] || [ "$gid" -le 0 ] 2>/dev/null; then
+        gid="23333"
+    fi
+    printf '%s' "$gid"
+}
+
+do_start() {
+    ensure_env
+
+    local BYPASS_GID
+    BYPASS_GID="$(resolve_bypass_gid)"
+
+    if [ ! -x "$SERVER_BIN" ]; then
+        fail "v2rayN.WebAPI binary missing or not executable: $SERVER_BIN"
+    fi
+    if [ ! -f "$PROXY_SCRIPT" ]; then
+        fail "web_proxy.py missing: $PROXY_SCRIPT"
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        fail "python3 is required to run web_proxy.py"
+    fi
+
+    if is_pid_running "$WEBAPI_PID_FILE" && is_pid_running "$WEBPROXY_PID_FILE"; then
+        log_msg "v2rayn-fn is already running"
+        return 0
+    fi
+
+    if ! is_pid_running "$WEBAPI_PID_FILE"; then
+        rm -f "$WEBAPI_PID_FILE"
+        log_msg "Starting v2rayN.WebAPI on 127.0.0.1:${V2RAYN_API_PORT} (bypass_gid=${BYPASS_GID:-none})..."
+        (
+            cd "$SERVER_DIR" || exit 1
+            if [ -n "$BYPASS_GID" ]; then
+                exec setpriv --reuid=0 --regid="$BYPASS_GID" --clear-groups \
+                    env \
+                    V2RAYN_DATA_HOME="$DATA_DIR" \
+                    ASPNETCORE_URLS="http://127.0.0.1:${V2RAYN_API_PORT}" \
+                    V2RAYN_WEB_API_KEY="$V2RAYN_WEB_API_KEY" \
+                    "$SERVER_BIN" --foreground
+            else
+                exec env \
+                    V2RAYN_DATA_HOME="$DATA_DIR" \
+                    ASPNETCORE_URLS="http://127.0.0.1:${V2RAYN_API_PORT}" \
+                    V2RAYN_WEB_API_KEY="$V2RAYN_WEB_API_KEY" \
+                    "$SERVER_BIN" --foreground
+            fi
+        ) >> "$WEBAPI_LOG" 2>&1 &
+        echo $! > "$WEBAPI_PID_FILE"
+    fi
+
+    if ! is_pid_running "$WEBPROXY_PID_FILE"; then
+        rm -f "$WEBPROXY_PID_FILE"
+        log_msg "Starting web_proxy.py on 0.0.0.0:${V2RAYN_WEB_PORT}..."
+        (
+            cd "$APPDEST" || exit 1
+            exec env \
+                APPDEST="$APPDEST" \
+                PKGETC="$PKGETC" \
+                PKGVAR="$PKGVAR" \
+                V2RAYN_BYPASS_GID="$BYPASS_GID" \
+                V2RAYN_WEB_API_KEY="$V2RAYN_WEB_API_KEY" \
+                WEB_HOST="0.0.0.0" \
+                WEB_PORT="$V2RAYN_WEB_PORT" \
+                API_HOST="127.0.0.1" \
+                API_PORT="$V2RAYN_API_PORT" \
+                WEBUI_DIR="$WEBUI_DIR" \
+                python3 -u "$PROXY_SCRIPT"
+        ) >> "$WEBPROXY_LOG" 2>&1 &
+        echo $! > "$WEBPROXY_PID_FILE"
+    fi
+
+    local i=0
+    while [ "$i" -lt 5 ]; do
+        if ! is_pid_running "$WEBAPI_PID_FILE"; then
+            stop_pid_file "$WEBPROXY_PID_FILE"
+            fail "v2rayN.WebAPI exited unexpectedly; check $WEBAPI_LOG"
+        fi
+        if ! is_pid_running "$WEBPROXY_PID_FILE"; then
+            stop_pid_file "$WEBAPI_PID_FILE"
+            fail "web_proxy.py exited unexpectedly; check $WEBPROXY_LOG"
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+
+    log_msg "v2rayn-fn started successfully (WebUI :${V2RAYN_WEB_PORT}, API :${V2RAYN_API_PORT})"
+
+    if [ -f "$TUN_SCRIPT" ]; then
+        (
+            APPDEST="$APPDEST" PKGETC="$PKGETC" PKGVAR="$PKGVAR" V2RAYN_BYPASS_GID="$BYPASS_GID" \
+            python3 -u "$TUN_SCRIPT" autostart
+        ) >> "$PKGVAR/tun.log" 2>&1 &
+    fi
+
+    return 0
+}
+
+cleanup_core_processes() {
+    local dirs=("$SERVER_DIR/bin/" "$DATA_DIR/bin/" "$DATA_DIR/v2rayN/bin/")
+    local dir
+    if command -v pkill >/dev/null 2>&1; then
+        for dir in "${dirs[@]}"; do
+            pkill -TERM -f "$dir" 2>/dev/null || true
+        done
+    fi
+    if command -v pgrep >/dev/null 2>&1; then
+        local i=0
+        local alive=0
+        while [ "$i" -lt 2 ]; do
+            alive=0
+            for dir in "${dirs[@]}"; do
+                if pgrep -f "$dir" >/dev/null 2>&1; then
+                    alive=1
+                    break
+                fi
+            done
+            [ "$alive" -eq 0 ] && break
+            sleep 1
+            i=$((i + 1))
+        done
+        if [ "$alive" -eq 1 ] && command -v pkill >/dev/null 2>&1; then
+            for dir in "${dirs[@]}"; do
+                pkill -KILL -f "$dir" 2>/dev/null || true
+            done
+        fi
+    fi
+}
+
+do_stop() {
+    log_msg "Stopping v2rayn-fn..."
+    if [ -f "$TUN_SCRIPT" ] && command -v python3 >/dev/null 2>&1; then
+        APPDEST="$APPDEST" PKGETC="$PKGETC" PKGVAR="$PKGVAR" V2RAYN_BYPASS_GID="$(resolve_bypass_gid)" \
+        python3 -u "$TUN_SCRIPT" stop --no-persist >> "$PKGVAR/tun.log" 2>&1 || true
+    fi
+    stop_pid_file "$WEBPROXY_PID_FILE"
+
+    if [ -x "$SERVER_BIN" ] && [ -f "$ENV_FILE" ]; then
+        set -a
+        # shellcheck disable=SC1090
+        . "$ENV_FILE"
+        set +a
+        (
+            cd "$SERVER_DIR" || exit 0
+            V2RAYN_DATA_HOME="$DATA_DIR" \
+            ASPNETCORE_URLS="http://127.0.0.1:${V2RAYN_API_PORT:-5080}" \
+            V2RAYN_WEB_API_KEY="${V2RAYN_WEB_API_KEY:-}" \
+            "$SERVER_BIN" --stop >> "$WEBAPI_LOG" 2>&1 || true
+        )
+    fi
+
+    stop_pid_file "$WEBAPI_PID_FILE"
+    cleanup_core_processes
+    log_msg "v2rayn-fn stopped"
+    return 0
+}
+
+do_status() {
+    if is_pid_running "$WEBAPI_PID_FILE" && is_pid_running "$WEBPROXY_PID_FILE"; then
+        echo "running"
+        return 0
+    fi
+    echo "stopped"
+    return 3
+}
+
+ACTION="${1:-}"
+case "$ACTION" in
+    start)
+        do_start
+        ;;
+    stop)
+        do_stop
+        ;;
+    restart)
+        do_stop
+        do_start
+        ;;
+    status)
+        do_status
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|status}" >&2
+        exit 1
+        ;;
+esac

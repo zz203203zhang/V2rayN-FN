@@ -1,0 +1,13 @@
+{
+  ".url": {
+    "v2rayn-fn.Application": {
+      "title": "v2rayN-FN",
+      "icon": "images/panel_{0}.png",
+      "type": "url",
+      "protocol": "http",
+      "port": "15080",
+      "url": "/",
+      "allUsers": true
+    }
+  }
+}

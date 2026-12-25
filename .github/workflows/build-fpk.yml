@@ -1,0 +1,200 @@
+name: Build v2rayn-fn fpk (x86_64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Package version (e.g. 0.1.0; empty uses manifest version)"
+        required: false
+        default: ""
+      v2rayn_ref:
+        description: "2dust/v2rayN git ref or tag (default: master)"
+        required: false
+        default: "master"
+      webui_ref:
+        description: "2dust/v2rayN-WebUI git ref or tag (default: main)"
+        required: false
+        default: "main"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve version
+        id: resolve
+        run: |
+          set -euo pipefail
+          if [ -n "${{ inputs.version }}" ]; then
+            VER="${{ inputs.version }}"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            REF="${{ github.ref }}"
+            VER="${REF##*/}"
+            VER="${VER#v}"
+          else
+            VER="$(grep -E '^version[[:space:]]*=' manifest | head -1 | sed 's/.*=//;s/[[:space:]]//g')"
+          fi
+          [ -n "$VER" ] || { echo "ERROR: cannot resolve version"; exit 1; }
+          echo "version=$VER"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+  build-fpk:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      V2RAYN_REF: ${{ inputs.v2rayn_ref || 'master' }}
+      WEBUI_REF: ${{ inputs.webui_ref || 'main' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Clone 2dust/v2rayN and build v2rayN.WebAPI on Debian 12 (glibc 2.36)
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${V2RAYN_REF}" https://github.com/2dust/v2rayN.git /tmp/v2rayN
+          mkdir -p app/server
+          docker run --rm \
+            -v /tmp/v2rayN:/src \
+            -v "${PWD}/app/server:/out" \
+            mcr.microsoft.com/dotnet/sdk:10.0 \
+            dotnet publish /src/v2rayN/v2rayN.WebAPI/v2rayN.WebAPI.csproj \
+              -c Release \
+              -r linux-x64 \
+              --self-contained true \
+              -p:WebVersion="${VERSION}" \
+              -o /out
+
+          chmod +x app/server/v2rayN.WebAPI
+          ls -lh app/server/v2rayN.WebAPI
+
+          echo "Checking glibc symbol requirements..."
+          if objdump -T app/server/v2rayN.WebAPI | grep -E 'GLIBC_2\.(3[789]|4[0-9])' ; then
+            echo "ERROR: v2rayN.WebAPI requires glibc >= 2.37, incompatible with fnOS (Debian 12 / glibc 2.36)"
+            exit 1
+          fi
+          echo "glibc <= 2.36 compatibility check passed"
+
+      - name: Fetch proxy cores and geo assets from upstream v2rayN release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ASSET_URL="$(python3 - <<'PY'
+          import json, os, urllib.request
+          req = urllib.request.Request(
+              "https://api.github.com/repos/2dust/v2rayN/releases?per_page=10",
+              headers={"User-Agent": "v2rayn-fn-ci", "Authorization": f"Bearer {os.environ['GH_TOKEN']}"},
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              releases = json.loads(resp.read().decode("utf-8"))
+          for rel in releases:
+              for asset in rel.get("assets", []):
+                  if asset.get("name") == "v2rayN-linux-64-WebAPI.zip":
+                      print(asset["browser_download_url"])
+                      raise SystemExit(0)
+          print("https://github.com/2dust/v2rayN/releases/download/8.0.6/v2rayN-linux-64-WebAPI.zip")
+          PY
+          )"
+          echo "Downloading: ${ASSET_URL}"
+          curl -fL --retry 3 -o /tmp/webapi.zip "${ASSET_URL}"
+          mkdir -p /tmp/webapi-extract
+          unzip -q /tmp/webapi.zip -d /tmp/webapi-extract
+          BIN_SRC="$(find /tmp/webapi-extract -type d -name bin | head -1)"
+          [ -n "${BIN_SRC}" ] || { echo "ERROR: bin directory not found in v2rayN-linux-64-WebAPI.zip"; exit 1; }
+          mkdir -p app/server/bin
+          cp -r "${BIN_SRC}/." app/server/bin/
+          find app/server/bin -type f -exec chmod +x {} + 2>/dev/null || true
+          ls -lh app/server/bin/
+
+      - name: Build 2dust/v2rayN-WebUI
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${WEBUI_REF}" https://github.com/2dust/v2rayN-WebUI.git /tmp/v2rayN-WebUI
+          cd /tmp/v2rayN-WebUI
+          npm ci
+          npm run build
+          cd "${GITHUB_WORKSPACE}"
+          rm -rf app/webui
+          mkdir -p app/webui
+          cp -r /tmp/v2rayN-WebUI/dist/. app/webui/
+          [ -f app/webui/index.html ] || { echo "ERROR: app/webui/index.html missing"; exit 1; }
+          ls -lh app/webui/
+
+      - name: Download fnpack
+        env:
+          FNPACK_VERSION: "1.2.1"
+          FNPACK_SHA256: "72d2a4095da676b64510b023731a227b369d80f8079bc45ff8a2f802ec0480c1"
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /usr/local/bin/fnpack "https://static2.fnnas.com/fnpack/fnpack-${FNPACK_VERSION}-linux-amd64"
+          echo "${FNPACK_SHA256}  /usr/local/bin/fnpack" | sha256sum -c -
+          chmod +x /usr/local/bin/fnpack
+          fnpack --help | head -3 || true
+
+      - name: Prepare manifest, permissions, and verify package
+        run: |
+          set -euo pipefail
+          sed -i "s/^version[[:space:]]*=.*/version               = ${VERSION}/" manifest
+          sed -i "s/^arch[[:space:]]*=.*/arch                  = x86_64/" manifest
+          sed -i "s/^platform[[:space:]]*=.*/platform              = x86/" manifest
+          chmod +x cmd/* app/web_proxy.py app/tun_manager.py
+          python3 scripts/gen_icon.py
+          python3 scripts/verify_package.py
+
+      - name: Build url and iframe .fpk packages
+        run: |
+          set -euo pipefail
+          find . -type l -not -path './.git/*' -delete 2>/dev/null || true
+
+          jq --exit-status '."\u002eurl"."v2rayn-fn.Application".type = "url"' app/ui/config > app/ui/config.tmp
+          mv app/ui/config.tmp app/ui/config
+          rm -f v2rayn-fn.fpk
+          fnpack build -d .
+          [ -f v2rayn-fn.fpk ] || { echo "ERROR: fnpack build url failed"; exit 1; }
+          mv v2rayn-fn.fpk "v2rayn-fn-${VERSION}-x86_64.fpk"
+
+          jq --exit-status '."\u002eurl"."v2rayn-fn.Application".type = "iframe"' app/ui/config > app/ui/config.tmp
+          mv app/ui/config.tmp app/ui/config
+          rm -f v2rayn-fn.fpk
+          fnpack build -d .
+          [ -f v2rayn-fn.fpk ] || { echo "ERROR: fnpack build iframe failed"; exit 1; }
+          mv v2rayn-fn.fpk "v2rayn-fn-${VERSION}-iframe-x86_64.fpk"
+
+          ls -lh v2rayn-fn-*.fpk
+
+      - name: Upload fpk artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: v2rayn-fn-fpk-x86_64-${{ github.sha }}
+          path: v2rayn-fn-*.fpk
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    needs: build-fpk
+    runs-on: ubuntu-24.04
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download fpk artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: fpk-assets
+          pattern: v2rayn-fn-fpk-x86_64-*
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: fpk-assets/v2rayn-fn-*.fpk
+          fail_on_unmatched_files: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

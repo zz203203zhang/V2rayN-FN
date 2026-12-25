@@ -1,0 +1,8 @@
+*.fpk
+app/server/
+app/webui/
+dist/
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
